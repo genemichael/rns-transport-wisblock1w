@@ -29,6 +29,7 @@ It is designed for safe field updates with:
 - Reticulum-compatible announce handling, route learning, and path table persistence (up to 200 entries, 24 h expiry)
 - Packet forwarding/relay for mesh/backbone transport with duplicate suppression
 - Announce relay queue with jitter and hop-count-aware flooding (32-slot queue)
+- RNS 1.6 network stamps on this node's own announces (needed by RNS 1.6.2), computed on-device and cached in flash
 - Active peer discovery via periodic discovery sweeps; nearby nodes replay cached signed announces
 - Configurable periodic announce and discovery cadence, adjustable at runtime and persisted to flash
 - **Encrypted peer-to-peer messaging** using X25519 + Ed25519 (per-peer public keys extracted from announces)
@@ -249,6 +250,94 @@ in the first, the rest in the second, exactly as RNode_Firmware
 per packet and never reassembled, so anything over 254 bytes on air
 (the map discovery announce, LXMF announces with a ratchet and a long
 name) was refused on TX with RadioLib rc -4 and counted as Invalid on RX.
+
+## Network stamps (RNS 1.6.2)
+
+RNS 1.6.2 drops any announce that does not carry a valid proof-of-work
+stamp. RatTunnel has always relayed other nodes' stamped announces
+unchanged; from this build it also stamps the announces it originates
+itself (`lxmf.delivery`, and `rnstransport.discovery.interface` when
+`discovery on`), so RNS 1.6.2 nodes accept them.
+
+```
+stamps          # each slot: ready | searching, <tries> tries, <seconds> s | waiting | off
+stamps dump     # DEST / MATERIAL / STAMP hex for each ready slot, for validation
+```
+
+`status` shows the same state on one `Stamps:` line.
+
+**First boot takes a while.** A stamp is 14 bytes whose
+`SHA256(material + stamp)` has 25 leading zero bits, where `material` is
+the destination hash, the public key and the name hash (90 bytes). That
+is 2^25 = 33.5 million hashes on average, searched in 48-try slices from
+the main loop so the radio, relay and console stay live. Expect very
+roughly 20 to 60 minutes per stamp on the nRF52840, and occasionally
+several times that (it is a lottery; an estimate until measured on the
+bench, `stamps` shows the running count). What happens meanwhile and
+afterwards:
+
+- Until a stamp is ready the node keeps announcing **without** one,
+  exactly as before. RNS 1.6.1 and older accept those; RNS 1.6.2 does
+  not see the node yet.
+- When a stamp is found it is saved to `/stamps.bin` and that
+  destination is announced within a few seconds.
+- Nothing in the material changes between announces, so one stamp lasts
+  as long as the identity does: name, position and radio settings do not
+  affect it, and after a reboot `stamps` shows `ready` at once.
+- Each destination needs its own stamp. `lxmf.delivery` is searched
+  first; the discovery destination is searched only with `discovery on`,
+  one search at a time.
+- `identity regen`, `factory-reset` and a RatHole boot scrub give the
+  node new destination hashes, so the search starts again. A stored
+  stamp that does not belong to the current identity is discarded when
+  it is loaded. With RatHole boot reset on, every power-on is a new
+  identity, so the node may never hold a stamp.
+
+**Not the discovery stamp.** The map announce below carries its own,
+older stamp inside the descriptor: LXStamper hashcash over an HKDF
+workblock, 16 bits, 32 bytes, checked by map listeners and recomputed
+when the name, position or radio parameters change. The network stamp
+has no workblock and no pre-hash, is 25 bits and 14 bytes, is checked
+by the transport core of every RNS 1.6 node, and never changes. A
+discovery announce needs both.
+
+On the air (`include/RNSStamp.h`) the stamp is an 18-byte trailer at the
+end of the announce app data, covered by the signature:
+`0xC1`, flags `0x00`, the 14-byte stamp, and a 2-byte link request cost
+of zero (RatTunnel accepts no links). When receiving, RatTunnel drops
+the trailer from its own view of the app data (peer names, `MSG:` text)
+and relays and caches the bytes exactly as received. Unstamped
+announces from older nodes are still accepted and relayed.
+
+Side effects to know about:
+
+- RNS 1.5.x receivers do not know the trailer. Names still parse, but a
+  stamped discovery announce will not validate on a 1.5.x map listener.
+  Stamped announces from any RNS 1.6 node behave the same way.
+- RatTunnel nodes that have not been updated show stray characters
+  after a `MSG:` text from an updated node.
+
+Validate a node's stamps against the reference implementation (needs
+`rns` 1.6.2 or newer):
+
+```
+python tools/validate_stamp.py < dump.txt     # paste `stamps dump` output
+python tools/validate_stamp.py --selftest     # the RNS 1.6.2 test vectors
+```
+
+Host tests for the stamp, the announce bytes, trailer stripping and the
+relay/cache path, built against the real `rweather/Crypto` SHA-256 and
+Ed25519:
+
+```
+test/run_stamp_test.sh             # fast checks
+test/run_stamp_test.sh --search    # plus one full 25-bit search, timed
+```
+
+The announce cache that answers path requests for other nodes now keeps
+announces up to 320 bytes (was 256), so a stamped LXMF announce with a
+long display name relayed through another transport is still cached
+(about 8 KB more RAM).
 
 ## Map discovery announce (RMAP, `discoverable = yes`)
 
@@ -525,6 +614,7 @@ Once a release exists with valid assets, the web flasher will list it automatica
 | `routes` | Routing table (dest hash, hops, age) |
 | `peers` | Known peers with name, hops, RSSI, SNR, age |
 | `identity` | Node identity hash and public keys |
+| `stamps` / `stamps dump` | RNS 1.6 announce stamps: per-slot state, or hex for `tools/validate_stamp.py` |
 | `version` | Firmware brand, version, build tag |
 | `test` / `ping` | One-line health response (machine-readable) |
 

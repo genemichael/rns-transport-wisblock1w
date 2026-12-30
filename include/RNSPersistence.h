@@ -84,6 +84,25 @@ struct DiscoveryConfigBlob {
 };
 #define DISCOVERY_CONFIG_VERSION 1
 
+// Network stamps (/stamps.bin, RNSStamp.h). The destination hash is
+// stored with each stamp so a file left over from another identity is
+// rejected entry by entry when it is loaded.
+struct StampEntryBlob {
+    uint8_t  valid;
+    uint8_t  reserved;
+    uint8_t  destHash[16];
+    uint8_t  stamp[14];
+    uint32_t tries;           // search effort, for the `stamps` command
+    uint32_t seconds;
+};
+struct StampsBlob {
+    uint8_t  version;         // STAMPS_BLOB_VERSION
+    uint8_t  reserved[3];
+    StampEntryBlob entries[2];
+    uint32_t checksum;
+};
+#define STAMPS_BLOB_VERSION 1
+
 struct GnssConfigBlob {
     uint8_t  version;
     uint8_t  mode;         // 0 off, 1 on
@@ -520,6 +539,45 @@ public:
 #endif
     }
 
+    // ── Network stamps (/stamps.bin) ─────────────────────────
+    static uint32_t computeStampsChecksum(const StampsBlob& b) {
+        uint32_t h = 2166136261UL; const uint8_t* p = (const uint8_t*)&b;
+        for (size_t i = 0; i < offsetof(StampsBlob, checksum); i++) { h ^= p[i]; h *= 16777619UL; }
+        return h;
+    }
+    bool loadStamps(StampsBlob& out) {
+#ifndef NATIVE_TEST
+        if (!fsReady) return false;
+        File f = InternalFS.open(STAMPS_FILE, FILE_O_READ);
+        if (!f) return false;
+        StampsBlob stored;
+        if (f.read((uint8_t*)&stored, sizeof(stored)) != sizeof(stored)) { f.close(); return false; }
+        f.close();
+        if (computeStampsChecksum(stored) != stored.checksum) return false;
+        if (stored.version != STAMPS_BLOB_VERSION) { InternalFS.remove(STAMPS_FILE); return false; }
+        out = stored;
+        return true;
+#else
+        (void)out; return false;
+#endif
+    }
+    bool saveStamps(const StampsBlob& input) {
+#ifndef NATIVE_TEST
+        if (!fsReady) return false;
+        StampsBlob b = input;
+        b.version = STAMPS_BLOB_VERSION;
+        b.checksum = computeStampsChecksum(b);
+        InternalFS.remove(STAMPS_FILE);
+        File f = InternalFS.open(STAMPS_FILE, FILE_O_WRITE);
+        if (!f) return false;
+        size_t written = f.write((uint8_t*)&b, sizeof(b));
+        f.close();
+        return written == sizeof(b);
+#else
+        (void)input; return false;
+#endif
+    }
+
     // ── GNSS config (/gps.bin) ───────────────────────────────
     static uint32_t computeGnssChecksum(const GnssConfigBlob& cfg) {
         uint32_t h = 2166136261UL; const uint8_t* b = (const uint8_t*)&cfg;
@@ -613,6 +671,7 @@ public:
         InternalFS.remove(LED_CONFIG_FILE);
         InternalFS.remove(DISPLAY_CONFIG_FILE);
         InternalFS.remove(PATH_TABLE_FILE);
+        InternalFS.remove(STAMPS_FILE);      // holds the old identity's destination hashes
 #endif
     }
 

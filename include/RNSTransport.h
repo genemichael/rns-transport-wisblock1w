@@ -9,6 +9,7 @@
 #include "RNSConfig.h"
 #include "RNSPacket.h"
 #include "RNSIdentity.h"
+#include "RNSStamp.h"
 #include <string.h>
 
 class RNSRadio;  // forward declaration
@@ -72,6 +73,10 @@ class RNSTransport {
 public:
     RNSIdentity*   identity = nullptr;
     RNSRadio*      radio    = nullptr;
+    // Network stamps for this node's own announces (set by main). When a
+    // destination's stamp is ready, sendAnnounceFor() appends its trailer;
+    // until then announces go out unstamped, as before RNS 1.6.
+    RNSStamp*      stamps   = nullptr;
     TransportStats stats;
     // Wall clock hook (set by main when GNSS time is available): unix
     // seconds, or 0 when none; LXMF timestamps then use uptime seconds.
@@ -408,12 +413,22 @@ public:
             if (memcmp(pkt.data, ourPub, RNS_KEYSIZE) == 0) return;
         }
 
+        // RNS 1.6 network stamp: an 18-byte trailer at the end of the
+        // app data. The signature (checked above) covers it, so it is
+        // dropped from the parsed VIEW only; pkt.raw, which is what gets
+        // cached and relayed, stays exactly as received. Unstamped
+        // announces from older nodes are handled as before.
+        const uint8_t* viewApp = announceInfo.appData;
+        const uint16_t viewAppLen = RNSStamp::strippedLength(announceInfo.appData,
+                                                             announceInfo.appDataLen);
+        if (viewAppLen == 0) viewApp = nullptr;
+
         // Extract peer name and messages from announce appData
         char extractedName[PEER_NAME_MAX] = {0};
 #ifndef NATIVE_TEST
-        if (announceInfo.appData && announceInfo.appDataLen > 0) {
-            const uint16_t appLen = announceInfo.appDataLen;
-            const uint8_t* app = announceInfo.appData;
+        if (viewApp && viewAppLen > 0) {
+            const uint16_t appLen = viewAppLen;
+            const uint8_t* app = viewApp;
 
             // Check for MSG: prefix (peer message)
             if (app && appLen > 4 && appLen < 96 &&
@@ -466,7 +481,7 @@ public:
         updatePath(pkt.destHash, nullptr, pkt.hops, rxRSSI, rxSNR,
                    extractedName[0] ? extractedName : nullptr,
                    pkt.data);
-        cacheAnnounce(pkt, announceInfo.appData, announceInfo.appDataLen);
+        cacheAnnounce(pkt, viewApp, viewAppLen);
 
         // Queue retransmission if within hop limit
         if (pkt.hops < RNS_MAX_HOPS) {
@@ -795,6 +810,65 @@ public:
     void processAnnounceQueue(uint32_t now);  // in RNSTransport.cpp
 
     // ── Local announce emission ──────────────────────────
+    /**
+     * @brief Build a complete HEADER_1 announce packet. Pure: no radio,
+     *        no RNG, so the host tests can match it byte for byte.
+     *
+     * Reference Reticulum layout (RNS/Destination.py announce()):
+     *   pubkey|nameHash|randomHash|SIGNATURE|appData
+     * signed bytes = destHash + pubkey + nameHash + randomHash + appData.
+     * (No ratchet: RatTunnel does not rotate keys, so the context flag
+     * stays clear and the signature sits at a fixed offset of 84.)
+     * Builds up to 1.0.33 put the signature AFTER appData, which the
+     * reference validator reads as a corrupt signature — a named
+     * RatTunnel node was invisible to Sideband/Columba/Ratspeak.
+     *
+     * @param stamp  14-byte network stamp, or nullptr. When given, the
+     *               18-byte trailer (RNSStamp.h) is appended to the app
+     *               data BEFORE signing, so the signature covers it.
+     * @return packet length, or 0 if it does not fit.
+     */
+    static uint16_t buildAnnounce(const RNSIdentity& id,
+                                  const uint8_t destHash[RNS_ADDR_LEN],
+                                  const uint8_t nameHash[RNS_NAME_HASH_LEN],
+                                  const uint8_t randomBlob[RNS_RANDOM_BLOB_LEN],
+                                  const uint8_t* appData, uint16_t appDataLen,
+                                  const uint8_t* stamp,
+                                  uint8_t* out, uint16_t outMax) {
+        if (!destHash || !nameHash || !randomBlob || !out) return 0;
+        if (!appData) appDataLen = 0;
+        const uint16_t baseLen = RNS_KEYSIZE + RNS_NAME_HASH_LEN + RNS_RANDOM_BLOB_LEN;
+        const uint16_t trailerLen = stamp ? RNS_STAMP_TRAILER_LEN : 0;
+        const uint32_t fullAppLen = (uint32_t)appDataLen + trailerLen;
+        const uint32_t totalDataLen = (uint32_t)baseLen + RNS_SIGLENGTH + fullAppLen;
+        const uint32_t headerLen = RNS_HEADER_SIZE + RNS_ADDR_LEN + 1;
+        if (headerLen + totalDataLen > RNS_MTU || headerLen + totalDataLen > outMax) return 0;
+
+        // signed = destHash | pubkey | nameHash | random | appData [| trailer]
+        static uint8_t signedBuf[RNS_MTU];
+        uint16_t sp = 0;
+        memcpy(signedBuf, destHash, RNS_ADDR_LEN);                 sp += RNS_ADDR_LEN;
+        id.getPublicKey(signedBuf + sp);                           sp += RNS_KEYSIZE;
+        memcpy(signedBuf + sp, nameHash, RNS_NAME_HASH_LEN);       sp += RNS_NAME_HASH_LEN;
+        memcpy(signedBuf + sp, randomBlob, RNS_RANDOM_BLOB_LEN);   sp += RNS_RANDOM_BLOB_LEN;
+        const uint16_t appStart = sp;
+        if (appDataLen > 0) { memcpy(signedBuf + sp, appData, appDataLen); sp += appDataLen; }
+        if (stamp)          { RNSStamp::writeTrailer(stamp, signedBuf + sp); sp += RNS_STAMP_TRAILER_LEN; }
+        static uint8_t signature[RNS_SIGLENGTH];
+        id.sign(signedBuf, sp, signature);
+
+        // packet = flags | hops | destHash | context | data
+        uint16_t pos = 0;
+        out[pos++] = (uint8_t)((HEADER_1 << 6) | (BROADCAST << 4) | (SINGLE << 2) | ANNOUNCE);
+        out[pos++] = 0x00;                                         // hops
+        memcpy(out + pos, destHash, RNS_ADDR_LEN);                 pos += RNS_ADDR_LEN;
+        out[pos++] = 0x00;                                         // context
+        memcpy(out + pos, signedBuf + RNS_ADDR_LEN, baseLen);      pos += baseLen;
+        memcpy(out + pos, signature, RNS_SIGLENGTH);               pos += RNS_SIGLENGTH;
+        if (fullAppLen > 0) { memcpy(out + pos, signedBuf + appStart, fullAppLen); pos += (uint16_t)fullAppLen; }
+        return pos;
+    }
+
     bool sendLocalAnnounce(const uint8_t* nameHash = nullptr,
                            const uint8_t* appData = nullptr,
                            uint16_t appDataLen = 0);

@@ -387,7 +387,11 @@ static_assert(LORA_TX_DBM >= LORA_TX_DBM_MIN && LORA_TX_DBM_ANNOUNCE_SAFE >= LOR
 #define HASH_CACHE_MAX      256
 #define ANNOUNCE_QUEUE_MAX   32
 #define ANNOUNCE_CACHE_MAX  128
-#define ANNOUNCE_CACHE_RAW_MAX 256
+// Longest raw announce kept for answering path requests. 320 covers an
+// RNS 1.6 stamped LXMF announce (ratchet + 18-byte stamp trailer) with a
+// long display name relayed through another transport (HEADER_2); 256
+// left room for ~17 name characters. 128 entries x 64 B = 8 KB of RAM.
+#define ANNOUNCE_CACHE_RAW_MAX 320
 #define PATH_EXPIRY_MS       (24UL * 3600UL * 1000UL)  // 24 h
 #define DEDUP_EXPIRY_MS      (5UL  * 60UL   * 1000UL)  // 5 min
 #define ANNOUNCE_JITTER_MS   2000
@@ -404,6 +408,13 @@ static_assert(LORA_TX_DBM >= LORA_TX_DBM_MIN && LORA_TX_DBM_ANNOUNCE_SAFE >= LOR
 #define DISCOVERY_INTERVAL_MIN_SEC 30U
 #define DISCOVERY_INTERVAL_MAX_SEC 7200U
 #define DISCOVERY_RESPONSE_COOLDOWN_MS 3000UL
+
+// ── Network stamps (RNS 1.6 announce proof-of-work, RNSStamp.h) ──
+// Leading zero bits required of SHA256(material + stamp). RNS 1.6.2
+// requires 23.5 by default and generates 25.
+#define RNS_STAMP_COST             25
+#define RNS_STAMP_TRIES_PER_SLICE  48      // hashes per loop() pass
+#define RNS_STAMP_ANNOUNCE_DELAY_MS 2000UL // found -> announce that destination
 
 // ── Peer messaging ────────────────────────────────────────
 #define PEER_NAME_MAX        16
@@ -438,6 +449,7 @@ static const uint8_t LED_CONFIG_VERSION = 3;
 #define LED_CONFIG_FILE      "/leds.bin"
 #define DISPLAY_CONFIG_FILE  "/display.bin"
 #define DISCOVERY_CONFIG_FILE "/discovery.bin"
+#define STAMPS_FILE          "/stamps.bin"
 #define GNSS_CONFIG_FILE     "/gps.bin"
 #define SECURITY_CONFIG_FILE "/security.bin"
 #define PATH_TABLE_FILE      "/paths.bin"

@@ -28,6 +28,7 @@
 #include "RNSConsole.h"
 #include "RNSDisplay.h"
 #include "RNSDiscovery.h"
+#include "RNSStamp.h"
 #include "RNSGnss.h"
 #include "RNSVext.h"
 #include "RNSEntropy.h"
@@ -44,6 +45,7 @@ static RNSDisplay     display;
 #endif
 static RNSDiscovery   discovery;
 uint8_t RNSDiscovery::workblock[DISCOVERY_WORKBLOCK_LEN];
+static RNSStamp       stamps;
 #if defined(PIN_VEXT_CTRL)
 uint8_t RNSVext::claims = 0;
 bool    RNSVext::on = false;
@@ -2029,8 +2031,11 @@ void RNSConsole::cmdDiscovery(const char* args) {
         return;
     }
     if (strcmp(args, "on") == 0)  { discovery.cfg.enabled = true;  discovery.refresh(now); persistDiscoveryConfig();
+                                    stamps.setWanted(RNSStamp::SLOT_DISCOVERY, true);
                                     io->println(discovery.stampReady ? F("Discovery enabled (stamp cached)") : F("Discovery enabled; computing stamp (~65k hashes)")); return; }
-    if (strcmp(args, "off") == 0) { discovery.cfg.enabled = false; discovery.searching = false; persistDiscoveryConfig(); io->println(F("Discovery disabled")); return; }
+    if (strcmp(args, "off") == 0) { discovery.cfg.enabled = false; discovery.searching = false; persistDiscoveryConfig();
+                                    stamps.setWanted(RNSStamp::SLOT_DISCOVERY, false);
+                                    io->println(F("Discovery disabled")); return; }
     if (strncmp(args, "interval", 8) == 0) {
         long m = atol(args + 8);
         if (m < DISCOVERY_INTERVAL_MIN_MIN || m > 1440) { io->println(F("Interval must be 5-1440 minutes")); return; }
@@ -2165,9 +2170,79 @@ void RNSConsole::cmdGps(const char* args) {
 #endif
 }
 
+// ── Network stamps (RNS 1.6 announce proof-of-work) ───────
+static void persistStamps() {
+    StampsBlob b = {};
+    for (uint8_t i = 0; i < RNSStamp::SLOT_COUNT; i++) {
+        const RNSStamp::SlotState& s = stamps.slots[i];
+        if (!s.ready) continue;
+        b.entries[i].valid = 1;
+        memcpy(b.entries[i].destHash, s.destHash, sizeof(b.entries[i].destHash));
+        memcpy(b.entries[i].stamp, s.stamp, sizeof(b.entries[i].stamp));
+        b.entries[i].tries = s.tries;
+        b.entries[i].seconds = s.seconds;
+    }
+    persist.saveStamps(b);
+}
+
+// One slot's state: "ready", "searching, N tries, S s", "waiting" or "off".
+static void printStampSlotState(Stream* io, uint8_t slot, uint32_t now) {
+    const RNSStamp::SlotState& s = stamps.slots[slot];
+    if (s.ready) {
+        io->print(F("ready"));
+        if (s.tries) { io->print(F(" (found after ")); io->print(s.tries); io->print(F(" tries, "));
+                       io->print(s.seconds); io->print(F(" s)")); }
+    } else if (s.searching) {
+        io->print(F("searching, ")); io->print(s.tries); io->print(F(" tries, "));
+        io->print((now - s.startedAt) / 1000UL); io->print(F(" s"));
+        if (discovery.searching) io->print(F(" (paused: discovery stamp)"));
+    } else if (s.wanted) {
+        io->print(F("waiting (one search at a time)"));
+    } else {
+        io->print(F("off"));
+    }
+}
+
+void RNSConsole::cmdStamps(const char* args) {
+    uint32_t now = millis();
+    static const char* const labels[RNSStamp::SLOT_COUNT] = { "lxmf.delivery", "discovery    " };
+    if (!args || !*args) {
+        io->print(F("── Network stamps (RNS 1.6, "));
+        io->print(RNS_STAMP_COST); io->println(F(" bits) ──"));
+        for (uint8_t i = 0; i < RNSStamp::SLOT_COUNT; i++) {
+            io->print(F("  ")); io->print(labels[i]); io->print(F("  "));
+            printHexBytes(io, stamps.slots[i].destHash, 8); io->print(F("..  "));
+            printStampSlotState(io, i, now); io->println();
+        }
+        io->println(F("  Announces go out unstamped until a stamp is ready (RNS 1.6.2 drops those)."));
+        io->println(F("  Usage: stamps | stamps dump"));
+        return;
+    }
+    if (strcmp(args, "dump") == 0) {
+        // Hex for tools/validate_stamp.py: one DEST / MATERIAL / STAMP group per ready slot.
+        bool any = false;
+        for (uint8_t i = 0; i < RNSStamp::SLOT_COUNT; i++) {
+            const RNSStamp::SlotState& s = stamps.slots[i];
+            if (!s.ready) continue;
+            any = true;
+            io->print(F("DEST ")); printHexBytes(io, s.destHash, RNS_ADDR_LEN); io->println();
+            io->print(F("MATERIAL ")); printHexBytes(io, s.material, RNS_STAMP_MATERIAL_LEN); io->println();
+            io->print(F("STAMP ")); printHexBytes(io, s.stamp, RNS_STAMP_LEN); io->println();
+        }
+        if (!any) io->println(F("No stamp ready yet"));
+        return;
+    }
+    io->println(F("Usage: stamps | stamps dump"));
+}
+
 // ── Extra `status` lines: discovery, GNSS, display, power ──────────
 static void statusExtraLines(Stream* io) {
     uint32_t now = millis();
+    io->print(F("  Stamps:     lxmf "));
+    printStampSlotState(io, RNSStamp::SLOT_LXMF, now);
+    io->print(F("; discovery "));
+    printStampSlotState(io, RNSStamp::SLOT_DISCOVERY, now);
+    io->println();
     io->print(F("  Discovery:  "));
     if (!discovery.cfg.enabled) io->println(F("off"));
     else {
@@ -2488,6 +2563,29 @@ void setup() {
         Serial.print(F(", stamp ")); Serial.println(discovery.stampReady ? F("cached") : (discovery.searching ? F("computing") : F("none")));
     }
 
+    // ── Network stamps (RNS 1.6) ──
+    // Stored stamps are re-checked against the current identity; anything
+    // that does not belong to it (identity regen, RatHole wipe) is dropped
+    // and searched again.
+    {
+        stamps.begin(&nodeIdentity);
+        stamps.setWanted(RNSStamp::SLOT_DISCOVERY, discovery.cfg.enabled);
+        StampsBlob sb = {};
+        if (persist.loadStamps(sb)) {
+            for (uint8_t i = 0; i < RNSStamp::SLOT_COUNT; i++) {
+                if (sb.entries[i].valid)
+                    stamps.adopt(sb.entries[i].destHash, sb.entries[i].stamp,
+                                 sb.entries[i].tries, sb.entries[i].seconds);
+            }
+        }
+        transport.stamps = &stamps;
+        Serial.print(F("[STAMP] lxmf.delivery "));
+        Serial.print(stamps.slots[RNSStamp::SLOT_LXMF].ready ? F("ready") : F("searching (~2^25 hashes)"));
+        Serial.print(F(", discovery "));
+        Serial.println(stamps.slots[RNSStamp::SLOT_DISCOVERY].ready ? F("ready")
+                       : (discovery.cfg.enabled ? F("queued") : F("off")));
+    }
+
 #if HAS_GNSS
     {
         GnssConfigBlob gc = {};
@@ -2654,6 +2752,24 @@ void loop() {
         Serial.print(F("[DISC] stamp found after ")); Serial.print(discovery.attempts);
         Serial.print(F(" attempts, ")); Serial.print((now - discovery.searchStartedAt) / 1000); Serial.println(F(" s"));
         persistDiscoveryConfig();
+    }
+    // Network stamp search: one slot at a time, paused while the (much
+    // shorter) discovery descriptor stamp search runs.
+    {
+        int8_t found = stamps.loop(now, discovery.searching);
+        if (found >= 0) {
+            const RNSStamp::SlotState& fs = stamps.slots[found];
+            Serial.print(F("[STAMP] ")); Serial.print(fs.appName);
+            Serial.print(F(" stamp found after ")); Serial.print(fs.tries);
+            Serial.print(F(" tries, ")); Serial.print(fs.seconds); Serial.println(F(" s"));
+            persistStamps();
+            // Announce that destination soon so RNS 1.6.2 nodes learn it.
+            if (found == RNSStamp::SLOT_LXMF) {
+                nextAnnounceAt = now + RNS_STAMP_ANNOUNCE_DELAY_MS;
+            } else if (discovery.cfg.enabled) {
+                discovery.nextAnnounceAt = now + RNS_STAMP_ANNOUNCE_DELAY_MS;
+            }
+        }
     }
 #if HAS_DISPLAY
     {

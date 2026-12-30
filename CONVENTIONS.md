@@ -72,3 +72,7 @@ pointer each; not documentation.
 ## Tests
 - `test/*.cpp` build under `native_test` with `NATIVE_TEST` stubs in
   `RNSConfig.h`; hardware code is fenced with `#ifndef NATIVE_TEST`.
+- `test/test_stamp.cpp` is the exception: it links the real
+  `rweather/Crypto` sources (SHA-256, Ed25519) instead of stubs, via
+  `test/run_stamp_test.sh`. Use that pattern for anything that must
+  match reference RNS bytes.

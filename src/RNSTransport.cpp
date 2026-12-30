@@ -96,63 +96,29 @@ bool RNSTransport::sendAnnounceFor(const uint8_t destHash[RNS_ADDR_LEN],
         announceAppData = (announceAppDataLen > 0) ? msgpackName : nullptr;
     }
 
-    const uint16_t baseLen = RNS_KEYSIZE + RNS_NAME_HASH_LEN + RNS_RANDOM_BLOB_LEN;
-    const uint16_t totalDataLen = baseLen + RNS_SIGLENGTH + announceAppDataLen;
-    if (totalDataLen > RNS_MTU) return false;
-
-    static uint8_t announceData[RNS_MTU];
-    memset(announceData, 0, totalDataLen);
-
-    // [pubkey 64B]
-    identity->getPublicKey(announceData);
-    // [nameHash 10B]
-    memcpy(announceData + RNS_KEYSIZE, nameHash, RNS_NAME_HASH_LEN);
-    // [randomBlob 10B]
+    uint8_t randomBlob[RNS_RANDOM_BLOB_LEN];
 #ifndef NATIVE_TEST
-    RNSEntropy::randomBytes(announceData + RNS_KEYSIZE + RNS_NAME_HASH_LEN, RNS_RANDOM_BLOB_LEN);
+    RNSEntropy::randomBytes(randomBlob, RNS_RANDOM_BLOB_LEN);
 #else
-    for (uint16_t i = 0; i < RNS_RANDOM_BLOB_LEN; i++) {
-        announceData[RNS_KEYSIZE + RNS_NAME_HASH_LEN + i] = (uint8_t)random(0, 256);
-    }
+    for (uint16_t i = 0; i < RNS_RANDOM_BLOB_LEN; i++) randomBlob[i] = (uint8_t)random(0, 256);
 #endif
 
-    // Reference Reticulum layout (RNS/Destination.py announce()):
-    //   pubkey|nameHash|randomHash|SIGNATURE|appData
-    // signed bytes = destHash + pubkey + nameHash + randomHash + appData.
-    // (No ratchet: RatTunnel does not rotate keys, so the context flag
-    // stays clear and the signature sits at a fixed offset of 84.)
-    // Builds up to 1.0.33 put the signature AFTER appData, which the
-    // reference validator reads as a corrupt signature — a named
-    // RatTunnel node was invisible to Sideband/Columba/Ratspeak.
-    static uint8_t signedBuf[RNS_MTU];
-    memcpy(signedBuf, destHash, RNS_ADDR_LEN);
-    memcpy(signedBuf + RNS_ADDR_LEN, announceData, baseLen);
-    if (announceAppData && announceAppDataLen > 0) {
-        memcpy(signedBuf + RNS_ADDR_LEN + baseLen, announceAppData, announceAppDataLen);
-    }
-    static uint8_t signature[RNS_SIGLENGTH];
-    identity->sign(signedBuf, RNS_ADDR_LEN + baseLen + announceAppDataLen, signature);
-
-    memcpy(announceData + baseLen, signature, RNS_SIGLENGTH);
-    if (announceAppData && announceAppDataLen > 0) {
-        memcpy(announceData + baseLen + RNS_SIGLENGTH, announceAppData, announceAppDataLen);
-    }
-
-    RNSPacket pkt;
-    pkt.ifacFlag    = false;
-    pkt.headerType  = HEADER_1;
-    pkt.contextFlag = false;
-    pkt.propType    = BROADCAST;
-    pkt.destType    = SINGLE;
-    pkt.packetType  = ANNOUNCE;
-    pkt.hops        = 0;
-    memcpy(pkt.destHash, destHash, RNS_ADDR_LEN);
-    pkt.context = 0x00;
-    pkt.data    = announceData;
-    pkt.dataLen = totalDataLen;
+    // RNS 1.6 network stamp, looked up by destination. Every announce
+    // this node originates comes through here (periodic, MSG:, path
+    // request answers, discovery). No stamp yet -> announce without one:
+    // RNS <= 1.6.1 still accepts those, 1.6.2 drops them either way.
+    const uint8_t* stamp = stamps ? stamps->lookup(destHash) : nullptr;
 
     static uint8_t outBuf[RNS_MTU];
-    uint16_t outLen = pkt.serialize(outBuf, RNS_MTU);
+    uint16_t outLen = buildAnnounce(*identity, destHash, nameHash, randomBlob,
+                                    announceAppData, announceAppDataLen, stamp,
+                                    outBuf, RNS_MTU);
+    if (outLen == 0 && stamp) {
+        // Would not fit with the trailer: send it unstamped rather than not at all.
+        outLen = buildAnnounce(*identity, destHash, nameHash, randomBlob,
+                               announceAppData, announceAppDataLen, nullptr,
+                               outBuf, RNS_MTU);
+    }
     if (outLen == 0) return false;
 
     // Announce-time TX cap (LORA_TX_DBM_ANNOUNCE_SAFE, RNSConfig.h).

@@ -125,6 +125,7 @@ private:
         else if (strcmp(command, "led")       == 0) cmdLed(args);
         else if (strcmp(command, "display")   == 0) cmdDisplay(args);
         else if (strcmp(command, "discovery") == 0) cmdDiscovery(args);
+        else if (strcmp(command, "stamps")    == 0) cmdStamps(args);
         else if (strcmp(command, "location")  == 0) cmdLocation(args);
         else if (strcmp(command, "gps")       == 0) cmdGps(args);
         else if (strcmp(command, "rathole")   == 0) cmdRathole(args);
@@ -614,6 +615,7 @@ private:
     void cmdLed(const char* args);  // implemented in main.cpp
     void cmdDisplay(const char* args);  // implemented in main.cpp
     void cmdDiscovery(const char* args);  // implemented in main.cpp
+    void cmdStamps(const char* args);     // implemented in main.cpp
     void cmdLocation(const char* args);   // implemented in main.cpp
     void cmdGps(const char* args);        // implemented in main.cpp
 
@@ -1989,6 +1991,7 @@ private:
         io->println(F("  led            Configure green/blue board LED behavior"));
         io->println(F("  display        TFT: display | timeout <s> | on | off | page"));
         io->println(F("  discovery      Map announce: discovery | on | off | interval <min> | now | dump"));
+        io->println(F("  stamps         RNS 1.6 announce stamps: stamps | stamps dump"));
         io->println(F("  location       location <lat> <lon> [height_m] | location clear"));
         io->println(F("  gps            GNSS: gps | on | off  (fills location, sets the clock)"));
         io->println(F("  rathole        Configure secure boot-scrub mode"));
