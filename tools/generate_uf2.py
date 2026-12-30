@@ -6,7 +6,10 @@ Converts the compiled .hex firmware to a .uf2 file for safe drag-and-drop
 flashing via the Adafruit nRF52 bootloader.
 
 Also syncs flasher/firmware/latest.uf2 so the web flasher always serves
-the latest locally built artifact.
+the latest locally built artifact (whichever board was built last), and
+flasher/firmware/<env>.uf2 for each board, so the flasher can list one
+local build per board. flasher/firmware/builds.json records which env
+latest.uf2 came from.
 
 Usage:
     Automatically invoked by PlatformIO via extra_scripts in platformio.ini.
@@ -15,6 +18,8 @@ Usage:
 """
 from __future__ import annotations
 
+import datetime
+import json
 import pathlib
 import struct
 import sys
@@ -113,6 +118,41 @@ def sync_latest_flasher_uf2(uf2_data: bytes, script_path: pathlib.Path) -> None:
     print(f"Flasher latest synced: {flasher_latest} ({len(uf2_data)} bytes)")
 
 
+def sync_board_flasher_uf2(uf2_data: bytes, script_path: pathlib.Path, env_name: str) -> None:
+    """Keep a per-board copy (flasher/firmware/<env>.uf2) and note which
+    env latest.uf2 now holds, so the flasher can offer every board."""
+    if not env_name:
+        return
+    workspace_root = script_path.resolve().parent.parent
+    fw_dir = workspace_root / "flasher" / "firmware"
+    fw_dir.mkdir(parents=True, exist_ok=True)
+    board_uf2 = fw_dir / f"{env_name}.uf2"
+    board_uf2.write_bytes(uf2_data)
+
+    manifest_path = fw_dir / "builds.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        manifest = {}
+    builds = manifest.get("builds") if isinstance(manifest.get("builds"), dict) else {}
+    builds[env_name] = {
+        "file": board_uf2.name,
+        "size": len(uf2_data),
+        "built": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    }
+    manifest = {"latest": env_name, "builds": builds}
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"Flasher board build synced: {board_uf2} (latest.uf2 = {env_name})")
+
+
+def _env_name_from_hex_path(hex_path: pathlib.Path) -> str:
+    """.pio/build/<env>/firmware.hex -> <env> (empty if not that layout)."""
+    parts = hex_path.resolve().parts
+    if len(parts) >= 3 and parts[-3] == "build":
+        return parts[-2]
+    return ""
+
+
 def manual_main() -> int:
     if len(sys.argv) < 3:
         print("UF2 generator usage: python tools/generate_uf2.py <input.hex> <output.uf2>")
@@ -123,6 +163,7 @@ def manual_main() -> int:
     print(f"Converting {hex_path} -> {uf2_path}")
     uf2_data = generate_uf2(hex_path, uf2_path)
     sync_latest_flasher_uf2(uf2_data, pathlib.Path(__file__))
+    sync_board_flasher_uf2(uf2_data, pathlib.Path(__file__), _env_name_from_hex_path(hex_path))
     return 0
 
 
@@ -150,6 +191,7 @@ try:
         try:
             uf2_data = generate_uf2(firmware_hex, firmware_uf2)
             sync_latest_flasher_uf2(uf2_data, _script_path_from_env(env))
+            sync_board_flasher_uf2(uf2_data, _script_path_from_env(env), env.subst("$PIOENV"))
         except Exception as exc:
             print(f"UF2 generation failed: {exc}")
 

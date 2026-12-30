@@ -2833,6 +2833,17 @@ const REPO = 'hipstereclipse/rns-transport-wisblock1w';
 const LOCAL_FIRMWARE_FALLBACK_URL = new URL('./firmware/latest.uf2', window.location.href).href;
 const RAW_FIRMWARE_FALLBACK_URL = `https://raw.githubusercontent.com/${REPO}/main/flasher/firmware/latest.uf2`;
 const FALLBACK_FIRMWARE_URLS = [LOCAL_FIRMWARE_FALLBACK_URL, RAW_FIRMWARE_FALLBACK_URL];
+// One local build per board. tools/generate_uf2.py writes
+// flasher/firmware/<env>.uf2 on every `pio run -e <env>`; a board is
+// listed only when its file is there. These never fall back to
+// latest.uf2, which holds whichever board happened to be built last.
+const LOCAL_BOARD_BUILDS = [
+  { env: 'wisblock_1w_transport', short: 'WisBlock 1W', label: 'WisBlock 1W (RAK3401 + RAK13302)', drive: 'RAK4631' },
+  { env: 'ikoka_stick_transport', short: 'Ikoka Stick', label: 'Ikoka Stick (XIAO nRF52840 + E22-900M30S)', drive: 'XIAO-BOOT' },
+  { env: 'heltec_t096_transport', short: 'Heltec T096', label: 'Heltec Mesh Node T096', drive: 'HT-n5262G' },
+];
+let localBoardEntries = [];
+let latestBuildEnv = '';      // env that latest.uf2 came from (builds.json), '' if unknown
 const MAX_RECENT_RELEASES = 8;
 const MIN_SUPPORTED_MAJOR = 1;
 
@@ -3839,6 +3850,50 @@ async function probeFirmwareAsset(url) {
   }
 }
 
+async function resolveLocalBoardBuilds() {
+  const entries = [];
+  for (const board of LOCAL_BOARD_BUILDS) {
+    const meta = await probeFirmwareAsset(new URL(`./firmware/${board.env}.uf2`, window.location.href).href);
+    if (!meta) continue;
+    entries.push({
+      tag_name: `local · ${board.short}`,
+      name: board.label,
+      prerelease: true,
+      published_at: meta.updatedAt,
+      _isLocalBoardBuild: true,
+      _board: board,
+      assets: [{
+        name: `${board.env}.uf2`,
+        state: 'uploaded',
+        browser_download_url: meta.url,
+        updated_at: meta.updatedAt,
+        size: meta.size || 0,
+        _noFallback: true
+      }]
+    });
+  }
+  try {
+    const res = await fetch(buildNoCacheUrl(new URL('./firmware/builds.json', window.location.href).href), { cache: 'no-store' });
+    latestBuildEnv = res.ok ? String((await res.json()).latest || '') : '';
+  } catch { latestBuildEnv = ''; }
+  return entries;
+}
+
+// Entries always shown above the GitHub releases: per-board local builds, then main.
+function pinnedReleaseEntries() {
+  return mainReleaseEntry ? [...localBoardEntries, mainReleaseEntry] : [...localBoardEntries];
+}
+
+function renderReleaseOptions(sel) {
+  sel.innerHTML = '';
+  releases.forEach((rel, i) => {
+    const opt = document.createElement('option');
+    opt.value = i;
+    opt.textContent = formatReleaseOption(rel);
+    sel.appendChild(opt);
+  });
+}
+
 async function resolveMainBranchAssetMeta() {
   for (const url of FALLBACK_FIRMWARE_URLS) {
     const meta = await probeFirmwareAsset(url);
@@ -3867,6 +3922,7 @@ async function fetchReleases() {
   sel.disabled = true;
 
   const mainAssetMeta = await resolveMainBranchAssetMeta();
+  localBoardEntries = await resolveLocalBoardBuilds();
   mainReleaseEntry = {
     tag_name: 'main',
     name: 'Latest main branch build',
@@ -3875,6 +3931,7 @@ async function fetchReleases() {
     _isMainBranchOption: true,
     assets: [{
       name: 'latest.uf2',
+      _isLatestUf2: true,
       state: 'uploaded',
       browser_download_url: mainAssetMeta.url,
       updated_at: mainAssetMeta.updatedAt,
@@ -3902,13 +3959,13 @@ async function fetchReleases() {
       const tools = document.getElementById('versionTools');
       if (tools) tools.style.display = 'none';
 
-      releases = [mainReleaseEntry];
+      releases = pinnedReleaseEntries();
 
       document.getElementById('noReleasesAlert').classList.add('show');
       document.getElementById('releaseSub').textContent = 'Using latest main build (fallback).';
-      sel.innerHTML = '<option value="0">main  —  Latest branch firmware</option>';
+      renderReleaseOptions(sel);
       sel.disabled = false;
-      sel.value = '0';
+      sel.value = String(releases.indexOf(mainReleaseEntry));
       onVersionChange();
       advanceWizard(1);
       return;
@@ -3932,12 +3989,12 @@ async function fetchReleases() {
     const tools = document.getElementById('versionTools');
     if (tools) tools.style.display = 'none';
 
-    releases = [mainReleaseEntry];
+    releases = pinnedReleaseEntries();
 
     document.getElementById('releaseSub').textContent = 'GitHub releases unavailable; using latest main build.';
-    sel.innerHTML = '<option value="0">main  —  Latest branch firmware</option>';
+    renderReleaseOptions(sel);
     sel.disabled = false;
-    sel.value = '0';
+    sel.value = String(releases.indexOf(mainReleaseEntry));
     onVersionChange();
     advanceWizard(1);
     document.getElementById('noReleasesAlert').classList.add('show');
@@ -3957,7 +4014,11 @@ function isLegacyRelease(rel) {
 }
 
 function formatReleaseOption(rel) {
-  if (rel && rel._isMainBranchOption) return 'main  —  Latest build from flasher/firmware/latest.uf2';
+  if (rel && rel._isLocalBoardBuild) return `Local build  —  ${rel._board.label}`;
+  if (rel && rel._isMainBranchOption) {
+    const board = LOCAL_BOARD_BUILDS.find(b => b.env === latestBuildEnv);
+    return 'main  —  Latest build from flasher/firmware/latest.uf2' + (board ? `  (${board.short} image)` : '');
+  }
   const tag = rel.tag_name || 'untagged';
   const name = (rel.name || '').trim();
   const suffix = rel.prerelease ? ' (pre)' : '';
@@ -3968,7 +4029,7 @@ function formatReleaseOption(rel) {
 function defaultReleaseIndex() {
   if (!releases.length) return -1;
 
-  const firstTagged = releases.findIndex(rel => rel && !rel._isMainBranchOption);
+  const firstTagged = releases.findIndex(rel => rel && !rel._isMainBranchOption && !rel._isLocalBoardBuild);
   if (firstTagged >= 0) return firstTagged;
 
   return 0;
@@ -3987,15 +4048,9 @@ function applyReleaseList() {
     ? [...allReleases]
     : (nonLegacy.length ? nonLegacy : allReleases).slice(0, MAX_RECENT_RELEASES);
 
-  releases = mainReleaseEntry ? [mainReleaseEntry, ...base] : base;
+  releases = [...pinnedReleaseEntries(), ...base];
 
-  sel.innerHTML = '';
-  releases.forEach((rel, i) => {
-    const opt = document.createElement('option');
-    opt.value = i;
-    opt.textContent = formatReleaseOption(rel);
-    sel.appendChild(opt);
-  });
+  renderReleaseOptions(sel);
 
   sel.disabled = releases.length === 0;
   const canExpandList = (total > MAX_RECENT_RELEASES) || (legacyCount > 0);
@@ -4013,7 +4068,7 @@ function applyReleaseList() {
     releaseSub.textContent = `${total} tagged release${total === 1 ? '' : 's'} available + main`; 
     if (hint) hint.textContent = total > MAX_RECENT_RELEASES ? `Showing all ${total}${legacyCount ? ` (${legacyCount} legacy)` : ''}` : '';
   } else {
-    const shownTagged = Math.max(0, releases.length - (mainReleaseEntry ? 1 : 0));
+    const shownTagged = Math.max(0, releases.length - pinnedReleaseEntries().length);
     releaseSub.textContent = `${total} tagged release${total === 1 ? '' : 's'} available + main`;
     if (hint) hint.textContent = `Showing ${shownTagged} recent${legacyCount ? ` · hiding ${legacyCount} legacy` : ''}`;
   }
@@ -4060,8 +4115,15 @@ function onVersionChange() {
       ? '<span class="badge badge-yellow">pre-release</span>'
       : '<span class="badge badge-green">stable</span>';
 
-    if (rel._isMainBranchOption) {
-      document.getElementById('releaseSub').textContent = 'Selected source: main branch latest.uf2 (recommended for newest fixes).';
+    if (rel._isLocalBoardBuild) {
+      document.getElementById('releaseSub').textContent =
+        `Selected source: local build for ${rel._board.label}. Bootloader drive: ${rel._board.drive}.`;
+      document.getElementById('versionPrerelease').innerHTML = '<span class="badge badge-blue">local build</span>';
+    } else if (rel._isMainBranchOption) {
+      const board = LOCAL_BOARD_BUILDS.find(b => b.env === latestBuildEnv);
+      document.getElementById('releaseSub').textContent = board
+        ? `Selected source: latest.uf2, which is the ${board.short} image (whichever board was built last).`
+        : 'Selected source: main branch latest.uf2 (recommended for newest fixes).';
       document.getElementById('versionPrerelease').innerHTML = '<span class="badge badge-blue">main branch</span>';
     } else {
       document.getElementById('releaseSub').textContent = `Selected source: GitHub release ${rel.tag_name || ''}`.trim();
@@ -7174,7 +7236,11 @@ async function downloadAsset(asset) {
     });
   }
 
-  for (const fallbackUrl of FALLBACK_FIRMWARE_URLS) {
+  // Only the "main / latest.uf2" entry may be served from latest.uf2.
+  // A GitHub release asset or a per-board local build must never be
+  // swapped for it: latest.uf2 is whichever board was built last, so a
+  // failed download used to hand over another board's image silently.
+  for (const fallbackUrl of (asset && asset._isLatestUf2) ? FALLBACK_FIRMWARE_URLS : []) {
     candidates.push({
       url: buildNoCacheUrl(fallbackUrl),
       init: { cache: 'no-store' },
@@ -7378,33 +7444,51 @@ async function withTimeout(promise, ms, message) {
 
 // Returns an error string if `bytes` (a UF2) must not be written to `dir`,
 // or null when it is safe / unknown.
-function checkImageForDrive(dir, bytes) {
+async function readBootloaderInfo(dir) {
+  // Every UF2 bootloader drive carries INFO_UF2.TXT (model, board ID, SoftDevice).
+  try {
+    const fh = await dir.getFileHandle('INFO_UF2.TXT');
+    return await (await fh.getFile()).text();
+  } catch { return ''; }
+}
+
+async function checkImageForDrive(dir, bytes) {
   if (!bytes || bytes.length < 512) return null;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (dv.getUint32(0, true) !== 0x0A324655) return null;      // not a UF2 header
   const base = dv.getUint32(12, true);                          // first block target address
   const drive = (dir && dir.name) ? String(dir.name) : '';
-  const isXiaoDrive = /XIAO/i.test(drive);
-  const isRakDrive  = /RAK4631|WISBLOCK|RAK/i.test(drive);
-  const isHeltecDrive = /HT-N5262|HELTEC/i.test(drive);   // T096 bootloader drive: HT-n5262G
+  // The folder name alone is not enough (a remembered or renamed folder
+  // let a WisBlock image through to a XIAO on 2026-12-30), so the board
+  // is also identified from the bootloader's own INFO_UF2.TXT.
+  const info = (dir && dir.getFileHandle) ? await readBootloaderInfo(dir) : '';
+  const sd = (info.match(/SoftDevice:\s*S140\s+(\d+)\./i) || [])[1] || '';
+  const isXiaoDrive = /XIAO/i.test(drive) || /XIAO/i.test(info) || sd === '7';
+  const isHeltecDrive = !isXiaoDrive && (/HT-N5262|HELTEC/i.test(drive) || /HT-n5262|Heltec/i.test(info));   // T096: HT-n5262G
+  const isRakDrive  = !isXiaoDrive && !isHeltecDrive && (/RAK4631|WISBLOCK|RAK/i.test(drive) || /RAK|WisCore|WisBlock/i.test(info) || sd === '6');
+  const seen = `drive "${drive || '?'}"` + (info ? `, bootloader reports ${(info.match(/Model:\s*(.+)/i) || [,'unknown model'])[1].trim()}${sd ? ', S140 v' + sd : ''}` : '');
   const imageKind = base === 0x27000 ? 'S140 v7.3.0 (Ikoka Stick / XIAO nRF52840)'
                   : base === 0x26000 ? 'S140 v6.1.1 (WisBlock 1W / RAK4631 / Heltec T096)'
                   : base === 0x1000  ? 'SoftDevice image'
                   : null;
   if (isHeltecDrive && base === 0x27000) {
-    return `Refusing to write: this UF2 is the Ikoka Stick / XIAO image (loads at 0x27000), but the drive is "${drive}". ` +
-           'A Heltec T096 boots its app at 0x26000 (S140 v6.1.1), so this image would never run. Pick the rns-transport-heltec-t096 asset.';
+    return `Refusing to write: this UF2 is the Ikoka Stick / XIAO image (loads at 0x27000), but the target is ${seen}. ` +
+           'A Heltec T096 boots its app at 0x26000 (S140 v6.1.1), so this image would never run. Pick the Heltec T096 build.';
   }
   if (isXiaoDrive && base === 0x26000) {
-    return `Refusing to write: this UF2 is the WisBlock 1W image (loads at 0x26000), but the drive is "${drive}". ` +
+    return `Refusing to write: this UF2 is a WisBlock 1W / Heltec T096 image (loads at 0x26000), but the target is ${seen}. ` +
            'On a XIAO nRF52840 that address is the last page of the S140 v7.3.0 SoftDevice and the board will no longer boot. ' +
-           'Pick the rns-transport-ikoka-stick asset (or a local ikoka_stick_transport firmware.uf2).';
+           'Pick "Local build — Ikoka Stick" (or a local ikoka_stick_transport firmware.uf2).';
   }
   if (isRakDrive && base === 0x27000) {
-    return `Refusing to write: this UF2 is the Ikoka Stick / XIAO image (loads at 0x27000), but the drive is "${drive}". ` +
-           'A RAK4631 boots its app at 0x26000, so this image would never run. Pick the rns-transport-wisblock1w asset.';
+    return `Refusing to write: this UF2 is the Ikoka Stick / XIAO image (loads at 0x27000), but the target is ${seen}. ` +
+           'A RAK4631 boots its app at 0x26000, so this image would never run. Pick the WisBlock 1W build.';
   }
-  if (imageKind) sysLog(`UF2 load address 0x${base.toString(16)} → ${imageKind}; drive "${drive || '?'}"\n`);
+  if ((base === 0x26000 || base === 0x27000) && !isXiaoDrive && !isRakDrive && !isHeltecDrive) {
+    return `Refusing to write: cannot tell which board ${seen} is (no INFO_UF2.TXT and an unknown name). ` +
+           'Select the bootloader drive itself (XIAO-BOOT, RAK4631 or HT-n5262G), not a folder.';
+  }
+  if (imageKind) sysLog(`UF2 load address 0x${base.toString(16)} → ${imageKind}; ${seen}\n`);
   return null;
 }
 
@@ -7428,7 +7512,7 @@ async function writeBufferToDir(dir, buf, name, onProgress = null) {
   // LED, dead console) until the SoftDevice page is restored. Refuse
   // the write when the bootloader drive name and the UF2's load
   // address disagree.
-  const guard = checkImageForDrive(dir, bytes);
+  const guard = await checkImageForDrive(dir, bytes);
   if (guard) {
     showFlashAlert('error', guard);
     throw new Error(guard);

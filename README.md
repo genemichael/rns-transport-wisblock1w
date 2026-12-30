@@ -592,6 +592,24 @@ The web UI:
 3. falls back to `flasher/firmware/latest.uf2` from `main` if no formal release is found
 4. allows local file upload as final fallback
 
+When served locally (`tools/serve_flasher.py`), the list also starts with
+one **Local build** entry per board you have built. Every
+`pio run -e <env>` writes `flasher/firmware/<env>.uf2` next to
+`latest.uf2`, so after building all three targets you can pick WisBlock
+1W, Ikoka Stick or Heltec T096 directly. These entries never fall back
+to `latest.uf2`, which is whichever board was built last (the list says
+which). The per-board files are local build output and are not
+committed. The list still opens on the newest GitHub release, so choose
+the Local build entry for your board before flashing.
+
+Two safeguards against writing one board's image to another: a release
+asset whose download fails is never replaced by `latest.uf2` (only the
+"main" entry uses that file), and before writing the flasher reads the
+bootloader drive's `INFO_UF2.TXT` as well as its name. A 0x26000 image
+(WisBlock 1W / Heltec T096) is refused on a XIAO, a 0x27000 image
+(Ikoka Stick) is refused on a RAK4631 or T096, and an app image is
+refused when the board cannot be identified at all.
+
 ## Publishing a Public Build (Release Path)
 
 To make the new build available publicly from the version picker:
